@@ -1,6 +1,6 @@
 # Copyright 2015 ABF OSIELL <https://osiell.com>
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
-from odoo import _, api, fields, models
+from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools.safe_eval import safe_eval
 
@@ -36,7 +36,7 @@ class AuditlogLog(models.Model):
         """Insert model_name and model_model field values upon creation."""
         for vals in vals_list:
             if not vals.get("model_id"):
-                raise UserError(_("No model defined to create log."))
+                raise UserError(self.env._("No model defined to create log."))
             model = self.env["ir.model"].sudo().browse(vals["model_id"])
             vals.update({"model_name": model.name, "model_model": model.model})
         return super().create(vals_list)
@@ -46,7 +46,7 @@ class AuditlogLog(models.Model):
         changes."""
         if "model_id" in vals:
             if not vals["model_id"]:
-                raise UserError(_("The field 'model_id' cannot be empty."))
+                raise UserError(self.env._("The field 'model_id' cannot be empty."))
             model = self.env["ir.model"].sudo().browse(vals["model_id"])
             vals.update({"model_name": model.name, "model_model": model.model})
         return super().write(vals)
@@ -58,48 +58,5 @@ class AuditlogLog(models.Model):
             "view_mode": "list,form",
             "res_model": self.model_id.model,
             "domain": [("id", "in", safe_eval(self.res_ids))],
-            "name": _("Exported Records"),
+            "name": self.env._("Exported Records"),
         }
-
-
-class AuditlogLogLine(models.Model):
-    _name = "auditlog.log.line"
-    _description = "Auditlog - Log details (fields updated)"
-
-    field_id = fields.Many2one(
-        "ir.model.fields", ondelete="set null", string="Field", index=True
-    )
-    log_id = fields.Many2one(
-        "auditlog.log", string="Log", ondelete="cascade", index=True
-    )
-    old_value = fields.Text()
-    new_value = fields.Text()
-    old_value_text = fields.Text("Old value Text")
-    new_value_text = fields.Text("New value Text")
-    field_name = fields.Char("Technical name", readonly=True)
-    field_description = fields.Char("Description", readonly=True)
-
-    @api.model_create_multi
-    def create(self, vals_list):
-        """Ensure field_id is not empty on creation and store field_name and
-        field_description."""
-        for vals in vals_list:
-            if not vals.get("field_id"):
-                raise UserError(_("No field defined to create line."))
-            field = self.env["ir.model.fields"].sudo().browse(vals["field_id"])
-            vals.update(
-                {"field_name": field.name, "field_description": field.field_description}
-            )
-        return super().create(vals_list)
-
-    def write(self, vals):
-        """Ensure field_id is set during write and update field_name and
-        field_description values."""
-        if "field_id" in vals:
-            if not vals["field_id"]:
-                raise UserError(_("The field 'field_id' cannot be empty."))
-            field = self.env["ir.model.fields"].sudo().browse(vals["field_id"])
-            vals.update(
-                {"field_name": field.name, "field_description": field.field_description}
-            )
-        return super().write(vals)

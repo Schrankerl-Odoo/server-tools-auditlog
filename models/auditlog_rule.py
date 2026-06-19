@@ -2,11 +2,11 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 
 import copy
-from collections import defaultdict
 
-from odoo import Command, _, api, fields, models
+from odoo import api, fields, models
 from odoo.exceptions import UserError
-from odoo.tools.misc import OrderedSet
+from odoo.fields import Command
+from odoo.orm.identifiers import NewId
 
 FIELDS_BLACKLIST = [
     "id",
@@ -59,36 +59,64 @@ class ThrowAwayCache:
     out unsaved values from the current user's cache during a write.
     """
 
+    # List of attributes of the transaction object that need to be set aside for
+    # a (temporary) clean slate.
+    transaction_attributes = [
+        "field_data",
+        "field_data_patches",
+        "field_dirty",
+        "protected",
+        "tocompute",
+    ]
+
     def __init__(self, env):
         self._transaction = env.transaction
 
     def __enter__(self):
-        """Replace the cache + tocompute on all envs and on the transaction.
+        """Replace the cache data storage of the transaction.
 
-        It is not enough to replace the cache on the current env, because once
-        a sudo is executed under the scope of this context manager, another new
-        or existing env is fetched which will have the original cache if we
-        don't swap them all out here.
+        Environments share a common cache that is stored in various properties
+        of the shared transaction. The transaction object itself is also linked
+        to the cursor, so if we want to keep using the same cursor, we need to
+        patch out these properties.
         """
-        self._original_cache = self._transaction.cache
-        # Copy the sets of records, which are popped on recompute but do not
-        # copy the keys because they do not match the original field object
-        # afterwards.
-        self._original_tocompute = defaultdict(OrderedSet)
-        for key, value in self._transaction.tocompute.items():
-            self._original_tocompute[key] = OrderedSet(value)
-        temporary_cache = api.Cache()
+        for attribute in self.transaction_attributes:
+            instance = getattr(self._transaction, attribute)
+            setattr(
+                self,
+                f"_original_{attribute}",
+                instance,
+            )
+            # Create an empty copy of the container instance
+            replacement = copy.copy(instance)
+            replacement.clear()
+            setattr(
+                self._transaction,
+                attribute,
+                replacement,
+            )
+
+        # Store a copy of the field cache memo of each env. This is slightly more
+        # elaborate because its value is different for each env.
+        self._original_field_cache_memos = {}
         for env in self._transaction.envs:
-            env.cache = temporary_cache
-        self._transaction.cache = temporary_cache
+            self._original_field_cache_memos[env] = dict(env._field_cache_memo)
+            env._field_cache_memo.clear()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Restore the original cache wherever it was replaced."""
+        """Restore the original cache data storage of the transaction."""
+        for attribute in self.transaction_attributes:
+            attr = getattr(self, f"_original_{attribute}")
+            setattr(self._transaction, attribute, attr)
+
+        # Restore the contents of the field_cache_memo of each env. Environments
+        # are read-only objects, so we cannot patch back the actual stashed copies.
         for env in self._transaction.envs:
-            env.cache = self._original_cache
-        self._transaction.cache = self._original_cache
-        self._transaction.tocompute = self._original_tocompute
+            env._field_cache_memo.clear()
+            if cache_memo := self._original_field_cache_memos.get(env):
+                for key, value in cache_memo.items():
+                    env._field_cache_memo[key] = value
 
 
 class AuditlogRule(models.Model):
@@ -148,8 +176,7 @@ class AuditlogRule(models.Model):
         "Log Exports",
         default=True,
         help=(
-            "Select this if you want to keep track of exports "
-            "of the model of this rule"
+            "Select this if you want to keep track of exports of the model of this rule"
         ),
     )
     log_type = fields.Selection(
@@ -158,16 +185,17 @@ class AuditlogRule(models.Model):
         required=True,
         default="full",
         help=(
-            "Full log: make a diff between the data before and after "
-            "the operation (log more info like computed fields which were "
-            "updated, but it is slower)\n"
-            "Fast log: only log the changes made through the create and "
-            "write operations (less information, but it is faster)"
+            "Full log: the previous values of updated fields are retrieved and "
+            "stored on the log lines. This includes stored computed fields on "
+            "the updated records that may be affected by the new values of other "
+            "fields.\n"
+            "Fast log: only log the new values assigned through the create and "
+            "write operations (less information, but it is faster)."
         ),
     )
 
     state = fields.Selection(
-        [("draft", "Draft"), ("subscribed", "Subscribed")],
+        [("draft", "Draft"), ("confirmed", "Confirmed")],
         required=True,
         default="draft",
     )
@@ -176,30 +204,31 @@ class AuditlogRule(models.Model):
         string="Action",
     )
     capture_record = fields.Boolean(
-        help="Select this if you want to keep track of Unlink Record",
+        string="Log values on deletion",
+        help=(
+            "In case of full logging, also log all values of records at the "
+            "time of deletion."
+        ),
     )
     users_to_exclude_ids = fields.Many2many(
         "res.users",
         string="Users to Exclude",
+        help="Changes made by these users are not logged.",
         context={"active_test": False},
     )
 
     fields_to_exclude_ids = fields.Many2many(
         "ir.model.fields",
         domain="[('model_id', '=', model_id)]",
+        help="Changes made to these fields are not logged.",
         string="Fields to Exclude",
     )
 
-    _sql_constraints = [
-        (
-            "model_uniq",
-            "unique(model_id)",
-            (
-                "There is already a rule defined on this model\n"
-                "You cannot define another: please edit the existing one."
-            ),
-        )
-    ]
+    _model_uniq = models.Constraint(
+        "unique(model_id)",
+        "There is already a rule defined on this model.\n"
+        "You cannot define another: please edit the existing one.",
+    )
 
     def _register_hook(self):
         """Get all rules and apply them to log method calls."""
@@ -209,7 +238,7 @@ class AuditlogRule(models.Model):
         if not hasattr(self.pool, "_auditlog_model_cache"):
             self.pool._auditlog_model_cache = {}
         if not self:
-            self = self.search([("state", "=", "subscribed")])
+            self = self.search([("state", "=", "confirmed")])
         return self._patch_methods()
 
     def _patch_method(self, model, method_name, check_attr):
@@ -237,7 +266,7 @@ class AuditlogRule(models.Model):
         updated = False
         model_cache = self.pool._auditlog_model_cache
         for rule in self:
-            if rule.state != "subscribed" or not self.pool.get(
+            if rule.state != "confirmed" or not self.pool.get(
                 rule.model_id.model or rule.model_model
             ):
                 continue
@@ -289,7 +318,7 @@ class AuditlogRule(models.Model):
         """Update the registry when a new rule is created."""
         for vals in vals_list:
             if "model_id" not in vals or not vals["model_id"]:
-                raise UserError(_("No model defined to create line."))
+                raise UserError(self.env._("No model defined to create line."))
             model = self.env["ir.model"].sudo().browse(vals["model_id"])
             vals.update({"model_name": model.name, "model_model": model.model})
         new_records = super().create(vals_list)
@@ -302,7 +331,7 @@ class AuditlogRule(models.Model):
         """Update the registry when existing rules are updated."""
         if "model_id" in vals:
             if not vals["model_id"]:
-                raise UserError(_("Field 'model_id' cannot be empty."))
+                raise UserError(self.env._("Field 'model_id' cannot be empty."))
             model = self.env["ir.model"].sudo().browse(vals["model_id"])
             vals.update({"model_name": model.name, "model_model": model.model})
         res = super().write(vals)
@@ -311,8 +340,8 @@ class AuditlogRule(models.Model):
         return res
 
     def unlink(self):
-        """Unsubscribe rules before removing them."""
-        self.unsubscribe()
+        """Set rules to draft before removing them."""
+        self.set_to_draft()
         return super().unlink()
 
     @api.model
@@ -335,7 +364,6 @@ class AuditlogRule(models.Model):
         users_to_exclude = self.mapped("users_to_exclude_ids")
 
         @api.model_create_multi
-        @api.returns("self", lambda value: value.id)
         def create_full(self, vals_list, **kwargs):
             self = self.with_context(auditlog_disabled=True)
             rule_model = self.env["auditlog.rule"]
@@ -371,7 +399,6 @@ class AuditlogRule(models.Model):
             return new_records
 
         @api.model_create_multi
-        @api.returns("self", lambda value: value.id)
         def create_fast(self, vals_list, **kwargs):
             self = self.with_context(auditlog_disabled=True)
             rule_model = self.env["auditlog.rule"]
@@ -446,7 +473,7 @@ class AuditlogRule(models.Model):
             rule_model = self.env["auditlog.rule"]
             fields_list = rule_model.get_auditlog_fields(self)
             records_write = (
-                self.filtered(lambda r: not isinstance(r.id, models.NewId))
+                self.filtered(lambda r: not isinstance(r.id, NewId))
                 .sudo()
                 .with_context(prefetch_fields=False)
             )
@@ -456,8 +483,6 @@ class AuditlogRule(models.Model):
             with ThrowAwayCache(self.env):
                 old_values = {d["id"]: d for d in records_write.read(fields_list)}
 
-            if self._name == "res.users":
-                vals = self._remove_reified_groups(vals)
             result = write_full.origin(self, vals, **kwargs)
             self.flush_recordset()
             if self.env.user in users_to_exclude:
@@ -613,8 +638,7 @@ class AuditlogRule(models.Model):
             return log_model.create(vals)
 
         for res_id in res_ids:
-            res = model_model.browse(res_id)
-            log_vals = {**vals, "name": res.display_name, "res_id": res_id}
+            log_vals = {**vals, "res_id": res_id}
 
             diff = DictDiffer(
                 new_values.get(res_id, EMPTY_DICT), old_values.get(res_id, EMPTY_DICT)
@@ -642,6 +666,9 @@ class AuditlogRule(models.Model):
                     fields_to_exclude,
                 )
             if method == "unlink" or log_vals.get("line_ids", {}):
+                res = model_model.browse(res_id)
+                res.fetch(["display_name"])
+                log_vals.update({"name": res.display_name})
                 log_model.create(log_vals)
 
     def _get_field(self, model_id, field_name):
@@ -808,8 +835,8 @@ class AuditlogRule(models.Model):
             ]
         return vals
 
-    def subscribe(self):
-        """Subscribe Rule for auditing changes on model and apply shortcut
+    def set_to_confirmed(self):
+        """Confirm Rule for auditing changes on model and apply shortcut
         to view logs on that model.
         """
         act_window_model = self.env["ir.actions.act_window"]
@@ -819,17 +846,17 @@ class AuditlogRule(models.Model):
                 f"[('model_id', '=', {rule.model_id.id}), ('res_id', '=', active_id)]"
             )
             vals = {
-                "name": _("View logs"),
+                "name": self.env._("View logs"),
                 "res_model": "auditlog.log",
                 "binding_model_id": rule.model_id.id,
                 "domain": domain,
             }
             act_window = act_window_model.sudo().create(vals)
-            rule.write({"state": "subscribed", "action_id": act_window.id})
+            rule.write({"state": "confirmed", "action_id": act_window.id})
         return True
 
-    def unsubscribe(self):
-        """Unsubscribe Auditing Rule on model."""
+    def set_to_draft(self):
+        """Reset Auditlog Rules state to draft."""
         # Revert patched methods
         self._revert_methods()
         for rule in self:
